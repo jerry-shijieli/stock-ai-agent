@@ -17,7 +17,7 @@ import sys
 import json
 import asyncio
 from datetime import datetime, timedelta
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, is_dataclass
 from typing import Dict, List, Optional, Any, Set
 from enum import Enum
 import logging
@@ -1058,7 +1058,20 @@ class PortfolioManagerAgent(BaseAgent):
             )
 
             # Wait for analysis responses (agents process autonomously)
-            technical_result, sentiment_result = await self._wait_for_analysis_responses()
+            technical_result_raw, sentiment_result_raw = await self._wait_for_analysis_responses()
+
+            technical_result = self._normalize_analysis_result(
+                technical_result_raw,
+                default_agent="TechnicalAnalyst",
+                symbol=symbol,
+                analysis_type="technical"
+            )
+            sentiment_result = self._normalize_analysis_result(
+                sentiment_result_raw,
+                default_agent="SentimentAnalyst",
+                symbol=symbol,
+                analysis_type="sentiment"
+            )
 
             # Step 3: Synthesize results into final recommendation
             final_recommendation = await self._synthesize_analysis(
@@ -1134,6 +1147,89 @@ class PortfolioManagerAgent(BaseAgent):
         # Timeout - return what we have
         return (self.message_responses.get("technical_analysis"), 
                 self.message_responses.get("sentiment_analysis"))
+
+    def _normalize_analysis_result(
+        self,
+        result: Optional[Any],
+        *,
+        default_agent: str,
+        symbol: str,
+        analysis_type: str
+    ) -> Dict[str, Any]:
+        """Ensure specialist analysis results always have the expected structure"""
+        def _safe_float(value: Any, default: float) -> float:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return default
+
+        def _ensure_list(value: Any) -> List[str]:
+            if isinstance(value, list):
+                return [str(v) for v in value if v is not None]
+            if value is None or value == "":
+                return []
+            return [str(value)]
+
+        if result is None:
+            readable_type = analysis_type.replace("_", " ").title()
+            self.logger.warning(
+                f"⚠️ Missing {readable_type} analysis result for {symbol}; using fallback placeholder"
+            )
+            return {
+                "agent_name": default_agent,
+                "symbol": symbol,
+                "analysis_type": analysis_type,
+                "score": 5.0,
+                "confidence": 0.0,
+                "key_insights": ["Analysis unavailable"],
+                "recommendations": ["Insufficient data to provide recommendation"],
+                "warnings": [f"{readable_type} analysis missing"],
+                "raw_analysis": "",
+                "timestamp": datetime.now().isoformat()
+            }
+
+        if is_dataclass(result):
+            normalized = asdict(result)
+        elif isinstance(result, dict):
+            normalized = dict(result)
+        else:
+            normalized = {
+                "agent_name": getattr(result, "agent_name", default_agent),
+                "symbol": getattr(result, "symbol", symbol),
+                "analysis_type": getattr(result, "analysis_type", analysis_type),
+                "score": getattr(result, "score", 5.0),
+                "confidence": getattr(result, "confidence", 0.0),
+                "key_insights": getattr(result, "key_insights", []),
+                "recommendations": getattr(result, "recommendations", []),
+                "warnings": getattr(result, "warnings", []),
+                "raw_analysis": getattr(result, "raw_analysis", ""),
+                "timestamp": getattr(result, "timestamp", datetime.now().isoformat())
+            }
+
+        normalized.setdefault("agent_name", default_agent)
+        normalized.setdefault("symbol", symbol)
+        normalized.setdefault("analysis_type", analysis_type)
+
+        normalized["score"] = _safe_float(normalized.get("score"), 5.0)
+        normalized["confidence"] = _safe_float(normalized.get("confidence"), 0.0)
+        normalized["key_insights"] = _ensure_list(normalized.get("key_insights"))
+        normalized["recommendations"] = _ensure_list(normalized.get("recommendations"))
+        normalized["warnings"] = _ensure_list(normalized.get("warnings"))
+        normalized["raw_analysis"] = normalized.get("raw_analysis") or ""
+
+        if not normalized["key_insights"]:
+            normalized["key_insights"] = ["Analysis unavailable"]
+        if not normalized["recommendations"]:
+            normalized["recommendations"] = ["Monitor until analysis available"]
+        if not normalized["warnings"]:
+            readable_type = analysis_type.replace("_", " ").title()
+            normalized["warnings"] = [f"{readable_type} analysis has gaps"]
+
+        timestamp = normalized.get("timestamp")
+        if timestamp is None:
+            normalized["timestamp"] = datetime.now().isoformat()
+
+        return normalized
     
     async def _process_messages_until_response(self, response_key: str, timeout: float):
         """Helper to process messages until a specific response is received"""
